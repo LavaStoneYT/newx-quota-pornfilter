@@ -14,7 +14,7 @@ import app.morphe.extension.newx.pornfilter.PornFilterGate;
  * Combined opt-in timeline gates ("Daily post quota" and "Porn-trigger filter").
  *
  * <p>The patch installs one hook at the head of the timeline success constructor, passing the
- * timeline type label and the raw items list here. When either gate is configured the hook first
+ * timeline type model and the raw items list here. When either gate is configured the hook first
  * runs the shared single-pass {@link NewXTimelineFilter#filterTimelineItems(Object)} (so
  * keyword/verified-type/AI-source filtering is applied before counting), then applies the porn
  * gate and finally the quota gate. The already-installed base filter hook re-runs afterwards on
@@ -32,9 +32,16 @@ public final class NewXTimelineGates {
     private NewXTimelineGates() {
     }
 
-    /** Entry point installed by the timeline gates patch. Must never throw. */
-    public static Object applyGates(String timelineType, Object timelineItems) {
+    /**
+     * Entry point installed by the timeline gates patch. Must never throw.
+     *
+     * <p>X 12.41 passes the timeline type as a typed model (the Kotlin enum
+     * {@code com.x.models.timelines.v}: FOR_YOU, FOLLOWING, SEARCH_TOP, ...), not a raw
+     * label; the string form is derived here for logging and surface classification.
+     */
+    public static Object applyGates(Object timelineTypeModel, Object timelineItems) {
         try {
+            String timelineType = timelineTypeModel == null ? null : String.valueOf(timelineTypeModel);
             if (timelineType != null && OBSERVED_TIMELINE_TYPES.add(timelineType)) {
                 Log.d(TAG, "observed timeline type: " + timelineType);
             }

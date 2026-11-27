@@ -22,7 +22,6 @@ public final class DailyQuotaGate {
 
     static final String SCOPE_HOME = "home";
     static final String SCOPE_SEARCH = "search";
-    private static final String WHO_TO_FOLLOW_HINT = "whotofollow";
     private static final String TAG = "NewXDailyQuota";
 
     private DailyQuotaGate() {
@@ -47,7 +46,12 @@ public final class DailyQuotaGate {
     /** Maps the raw timeline type label to a quota scope: home, search, or null (not counted). */
     static String classify(String timelineType) {
         String label = timelineType == null ? "" : timelineType.toLowerCase(Locale.ROOT);
-        if (label.contains(SCOPE_HOME)) return SCOPE_HOME;
+        // X 12.41 labels are the names of the typed timeline enum (com.x.models.timelines.v):
+        // FOR_YOU / FOLLOWING / RANKED_FOLLOWING for home surfaces and SEARCH_TOP /
+        // SEARCH_LATEST / ... for search surfaces.
+        if (label.contains(SCOPE_HOME) || label.contains("for_you") || label.contains("following")) {
+            return SCOPE_HOME;
+        }
         if (label.contains(SCOPE_SEARCH)) return SCOPE_SEARCH;
         return null;
     }
@@ -65,17 +69,16 @@ public final class DailyQuotaGate {
         DailyQuotaStore store = DailyQuotaStore.shared();
         int remaining = quota - store.count(scope);
         boolean endReached = remaining <= 0;
-        List<Object> kept = new ArrayList<>(entries.size());
+        int keptCount = 0;
         List<String> newlyCounted = new ArrayList<>();
 
         for (Object entry : entries) {
             if (endReached) {
-                // Past the quota point: only "Who to follow" modules survive on the home surface
-                // (the native end-of-feed module); everything else, including pagination
-                // cursors, is dropped so neither rendering nor pagination can continue.
-                if (SCOPE_HOME.equals(scope) && isWhoToFollowModule(entry)) {
-                    kept.add(entry);
-                }
+                // Past the quota point everything is dropped, including pagination cursors, so
+                // neither rendering nor pagination can continue. X's native "Who to follow"
+                // end-of-feed module is dropped too: the timeline items are a kotlinx
+                // ImmutableList and only a contiguous prefix keeps the correct runtime type
+                // (see immutablePrefix); QuotaEndCard still shows the end-of-quota card.
                 continue;
             }
 
@@ -94,7 +97,7 @@ public final class DailyQuotaGate {
             }
             remaining -= fresh.size();
             newlyCounted.addAll(fresh);
-            kept.add(entry);
+            keptCount++;
         }
 
         if (!newlyCounted.isEmpty()) {
@@ -105,16 +108,24 @@ public final class DailyQuotaGate {
             showEndCard(scope, store);
         }
 
-        if (kept.size() == entries.size()) return timelineItems;
-        if (kept.isEmpty()) return java.util.Collections.emptyList();
-        return kept;
+        if (keptCount == entries.size()) return timelineItems;
+        return immutablePrefix(timelineItems, keptCount);
     }
 
-    private static boolean isWhoToFollowModule(Object entry) {
-        if (!NewXTimelineGates.modelIsModule(entry)) return false;
-        String entryId = NewXTimelineGates.modelModuleEntryId(entry);
-        if (entryId == null) return false;
-        return entryId.toLowerCase(Locale.ROOT).contains(WHO_TO_FOLLOW_HINT);
+    /**
+     * Returns a contiguous prefix of the timeline items that keeps the original list's runtime
+     * type: X stores the items as a kotlinx ImmutableList, and only its own subList views (or
+     * the original list) are assignable to that type — plain java.util List wrappers are not.
+     */
+    private static Object immutablePrefix(Object timelineItems, int prefixLength) {
+        try {
+            return timelineItems.getClass()
+                    .getMethod("subList", int.class, int.class)
+                    .invoke(timelineItems, 0, prefixLength);
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            Log.e(TAG, "failed to truncate timeline items; failing open", error);
+            return timelineItems;
+        }
     }
 
     private static List<String> entryPostIds(Object entry) {
