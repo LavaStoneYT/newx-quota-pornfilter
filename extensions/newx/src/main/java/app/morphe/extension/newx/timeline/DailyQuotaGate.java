@@ -14,6 +14,11 @@ import app.morphe.extension.newx.pornfilter.PornFilterGate;
  * (after keyword/verified-type/AI-source/porn filtering), and truncates the timeline once the
  * daily quota is exhausted. "For You" and "Following" share the home counter; Search has its own
  * counter. A quota of 0 disables the gate for that surface.
+ *
+ * <p>Surface classification uses the timeline type model's stable enum-constant name (see
+ * {@link NewXTimelineGates#timelineName}): FOR_YOU / FOLLOWING / RANKED_FOLLOWING map to the
+ * home scope, SEARCH_* to the search scope, and anything else (profiles, lists, bookmarks,
+ * notifications, ...) is left untouched by design.
  */
 public final class DailyQuotaGate {
 
@@ -43,21 +48,27 @@ public final class DailyQuotaGate {
         }
     }
 
-    /** Maps the raw timeline type label to a quota scope: home, search, or null (not counted). */
-    static String classify(String timelineType) {
-        String label = timelineType == null ? "" : timelineType.toLowerCase(Locale.ROOT);
-        // X 12.41 labels are the names of the typed timeline enum (com.x.models.timelines.v):
-        // FOR_YOU / FOLLOWING / RANKED_FOLLOWING for home surfaces and SEARCH_TOP /
-        // SEARCH_LATEST / ... for search surfaces.
-        if (label.contains(SCOPE_HOME) || label.contains("for_you") || label.contains("following")) {
+    /**
+     * Maps the timeline type model's stable name to a quota scope: home, search, or null (not
+     * counted). Unknown-but-plausible home/search variants still classify through their
+     * contains-checks; everything else stays untouched (fail-safe, logged once per type by
+     * the gate orchestrator).
+     */
+    static String classify(Object timelineTypeModel) {
+        String label = NewXTimelineGates.timelineName(timelineTypeModel);
+        if (label == null) return null;
+        String value = label.toLowerCase(Locale.ROOT);
+        // X 12.41 enum constants: FOR_YOU, FOLLOWING, RANKED_FOLLOWING for home surfaces and
+        // SEARCH_TOP / SEARCH_LATEST / ... for search surfaces.
+        if (value.contains("for_you") || value.contains("following") || value.contains("home")) {
             return SCOPE_HOME;
         }
-        if (label.contains(SCOPE_SEARCH)) return SCOPE_SEARCH;
+        if (value.contains("search")) return SCOPE_SEARCH;
         return null;
     }
 
-    static Object apply(String timelineType, Object timelineItems) {
-        String scope = classify(timelineType);
+    static Object apply(Object timelineTypeModel, Object timelineItems) {
+        String scope = classify(timelineTypeModel);
         if (scope == null) return timelineItems;
         int quota = quotaFor(SCOPE_HOME.equals(scope) ? HOME_QUOTA_KEY : SEARCH_QUOTA_KEY);
         if (quota <= 0) return timelineItems;

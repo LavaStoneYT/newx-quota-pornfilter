@@ -5,6 +5,7 @@ import app.crimera.bytecode.insertHook
 import app.crimera.bytecode.methodReference
 import app.crimera.patches.common.requireExactlyOne
 import app.crimera.patches.newx.models.ModelFieldAccessor
+import app.crimera.patches.newx.models.fieldForToStringLabel
 import app.crimera.patches.newx.models.resolveFieldAccessor
 import app.crimera.patches.newx.models.resolvedNewXInlineMediaModels
 import app.crimera.patches.newx.models.resolvedNewXPostMediaModels
@@ -27,9 +28,10 @@ private const val BRIDGES_DESCRIPTOR = "Lapp/morphe/extension/newx/pornfilter/Po
 /**
  * Emits the porn filter's typed model bridges into the extension: contextual/canonical post
  * navigation, media-entity type checks and URL extraction from the resolved inline media
- * models, and the blurred-media interstitial construction/write used as the native hidden
- * placeholder. All model contracts are resolved from the target APK at patch time; the
- * extension stubs stay inert without this patch.
+ * models, the canonical post's text (quoted/repost text scanning), and the blurred-media
+ * interstitial construction/read/write used as the native hidden placeholder. All model
+ * contracts are resolved from the target APK at patch time; the extension stubs stay inert
+ * without this patch.
  */
 internal val newXPornFilterBridgesPatch =
     bytecodePatch(default = false) {
@@ -56,6 +58,30 @@ private fun patchPornFilterBridges() {
         )
     val canonicalPostDescriptor = postMediaModels.postModels.canonicalPostDescriptor
     val interstitialField = postMediaModels.contextualTweetInterstitialField
+
+    // Optional strictness enhancement: the canonical post's own text field, used to scan the
+    // quoted/reposted post's words alongside its media. The ", text=" toString label is
+    // expected on the canonical-post model but is not pinned by a required fingerprint, so a
+    // missing or non-String field leaves the bridge inert (quoted text simply not scanned)
+    // instead of failing the required media/interstitial paths of this patch.
+    val canonicalPostTextField = runCatching {
+        val canonicalPostClass = context.mutableClassDefBy(canonicalPostDescriptor)
+        val canonicalToString = requireExactlyOne(
+            "porn-filter canonical post toString",
+            canonicalPostClass.methods.filter { method ->
+                method.name == "toString" &&
+                    method.parameterTypes.isEmpty() &&
+                    method.returnType == STRING_DESCRIPTOR
+            },
+        )
+        canonicalToString.fieldForToStringLabel(", text=").also { field ->
+            if (field.type != STRING_DESCRIPTOR) {
+                throw PatchException(
+                    "NewX porn-filter canonical-post text field is not a String: $field",
+                )
+            }
+        }
+    }.getOrNull()
 
     val interstitialType = interstitialField.type
     val interstitialClass = context.mutableClassDefBy(interstitialType)
@@ -254,6 +280,20 @@ private fun patchPornFilterBridges() {
         returnObject(work)
     }
 
+    // ── Canonical post text field read (quoted/reposted text scanning) ──────────
+    // Emitted only when the optional canonical-post text field resolved; otherwise the
+    // extension stub stays inert and quoted text is not scanned.
+    if (canonicalPostTextField != null) {
+        bridge("getCanonicalText", OBJECT_DESCRIPTOR, STRING_DESCRIPTOR).emit { method ->
+            val work = 0
+            val receiver = method.p0Register
+            move(work, receiver, OBJECT_DESCRIPTOR)
+            checkCast(work, canonicalPostDescriptor)
+            iget(work, work, canonicalPostTextField)
+            returnObject(work)
+        }
+    }
+
     // ── Media entity type checks against the resolved inline media models ───────
     bridge("isImageMedia", OBJECT_DESCRIPTOR, "Z", additionalRegisters = 1).emit { method ->
         instanceOf(method.p0Register, method.p0Register, inlineMediaModels.imageMediaDescriptor)
@@ -334,6 +374,15 @@ private fun patchPornFilterBridges() {
         newInstance(3, interstitialType)
         invokeDirect(methodReference(interstitialConstructorDescriptor), 3, 0, 1, 2)
         returnObject(3)
+    }
+
+    bridge("getPostInterstitial", OBJECT_DESCRIPTOR, OBJECT_DESCRIPTOR).emit { method ->
+        val work = 0
+        val receiver = method.p0Register
+        move(work, receiver, OBJECT_DESCRIPTOR)
+        checkCast(work, contextualPostDescriptor)
+        iget(work, work, interstitialField)
+        returnObject(work)
     }
 
     bridge("setPostInterstitial", "$OBJECT_DESCRIPTOR$OBJECT_DESCRIPTOR", "V", additionalRegisters = 1).emit { method ->

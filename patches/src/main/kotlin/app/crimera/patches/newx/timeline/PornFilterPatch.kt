@@ -15,17 +15,21 @@ private const val PORN_FILTER_FRAGMENT_DESCRIPTOR =
     "Lapp/morphe/extension/newx/pornfilter/PornFilterSettingsFragment;"
 
 /**
- * Porn-trigger filter. Before display, every post's text and media (images, GIFs/videos,
- * including reposted media and comment threads rendered through the timeline pipeline) are
- * scanned asynchronously: text/images go to Google AI Studio's gemini-decision-1 with
- * Cloudflare's @cf/cloudflare/clef as fallback on error/timeout/429/5xx; video and animated
- * GIF (MP4 variants) go to @cf/cloudflare/clef-omni. Each model answers "Could this be a porn
- * trigger (explicit, nude or sexually suggestive)?" and its native probability is cached
- * persistently per post and per media URL, so threshold changes need no rescans. Posts at or
- * above the threshold, unscanned posts, and posts whose scan keeps failing are hidden behind
- * X's native blurred-media interstitial (no preview, no autoplay); X's own "View" action on
- * that interstitial reveals the post. Scans run as items load with small timeouts and a small
- * concurrency cap, and failed scans retry with backoff.
+ * Porn-trigger filter. Before display, every post's text, its quoted/reposted post's text,
+ * and media (images, GIFs/videos) are scanned asynchronously: text/images go to Google AI
+ * Studio's gemini-decision-1 with Cloudflare's @cf/cloudflare/clef as fallback on
+ * error/timeout/429/5xx; video and animated GIF (MP4 variants) go to
+ * @cf/cloudflare/clef-omni. Each model answers four focused yes/no questions (explicit
+ * acts, nudity, suggestiveness, adult-content promotion) and the verdict is the maximum
+ * probability, so any one dimension fires while unrelated content stays at its baseline;
+ * the raw probability is cached persistently per post and per media URL, so threshold
+ * changes need no rescans. Unambiguous local triggers (adult-site links, explicit
+ * solicitation slang, sexual emoji signaling) are additionally matched offline with no
+ * network call. Posts at or above the threshold, locally triggered posts, unscanned posts,
+ * and posts whose scan keeps failing are hidden behind X's native blurred-media
+ * interstitial (no preview, no autoplay); X's own "View" action on that interstitial
+ * reveals the post. Scans run as items load with small timeouts and a small concurrency
+ * cap, and failed scans retry with backoff.
  */
 @Suppress("unused")
 val pornFilterPatch =
@@ -57,8 +61,6 @@ val pornFilterPatch =
                         choice("0.05", "piko_newx_porn_filter_threshold_005"),
                         choice("0.10", "piko_newx_porn_filter_threshold_010"),
                         choice("0.20", "piko_newx_porn_filter_threshold_020"),
-                        choice("0.35", "piko_newx_porn_filter_threshold_035"),
-                        choice("0.50", "piko_newx_porn_filter_threshold_050"),
                     ),
                 )
                 customScreen(

@@ -8,10 +8,10 @@ import java.util.List;
 import app.morphe.extension.newx.timeline.NewXTimelineGates;
 
 /**
- * Collects the scannable components of a timeline post: the post text and every media entity's
- * URL (image URL, or GIF/video variant URLs, preferring MP4 variants). Uses only the patch-time
- * resolved bridges; when a bridge is inert (patch not applied) the corresponding component is
- * simply missing.
+ * Collects the scannable components of a timeline post: the post text, the text of the
+ * reposted/quoted canonical post, and every media entity's URL (image URL, or GIF/video
+ * variant URLs, preferring MP4 variants). Uses only the patch-time resolved bridges; when a
+ * bridge is inert (patch not applied) the corresponding component is simply missing.
  */
 final class PornFilterMediaCollector {
 
@@ -20,33 +20,45 @@ final class PornFilterMediaCollector {
     private PornFilterMediaCollector() {
     }
 
-    static List<MediaRef> collect(Object postItem) {
-        List<MediaRef> refs = new ArrayList<>();
-        collectFrom(postItem, refs, true);
-        return refs;
+    /** Everything collected from one timeline post for scanning. */
+    static final class Collected {
+        final List<MediaRef> media = new ArrayList<>();
+        String quotedText;
+
+        boolean hasContent() {
+            return quotedText != null && !quotedText.trim().isEmpty() || !media.isEmpty();
+        }
     }
 
-    private static void collectFrom(Object postItem, List<MediaRef> refs, boolean includeRepost) {
+    static Collected collect(Object postItem) {
+        Collected collected = new Collected();
+        collectFrom(postItem, collected);
+        return collected;
+    }
+
+    private static void collectFrom(Object postItem, Collected collected) {
         try {
             Object mediaList = PornFilterModelBridges.getPostMediaList(postItem);
             if (mediaList instanceof Iterable<?> entities) {
                 for (Object media : entities) {
-                    collectMedia(media, refs);
+                    collectMedia(media, collected.media);
                 }
             } else if (mediaList != null) {
-                collectMedia(mediaList, refs);
+                collectMedia(mediaList, collected.media);
             }
-            if (includeRepost) {
-                Object repostedCanonical = PornFilterModelBridges.getRepostedCanonical(postItem);
-                if (repostedCanonical != null) {
-                    Object media = PornFilterModelBridges.getCanonicalMedia(repostedCanonical);
-                    if (media instanceof Iterable<?> entities) {
-                        for (Object entity : entities) {
-                            collectMedia(entity, refs);
-                        }
-                    } else if (media != null) {
-                        collectMedia(media, refs);
+            Object repostedCanonical = PornFilterModelBridges.getRepostedCanonical(postItem);
+            if (repostedCanonical != null) {
+                Object media = PornFilterModelBridges.getCanonicalMedia(repostedCanonical);
+                if (media instanceof Iterable<?> entities) {
+                    for (Object entity : entities) {
+                        collectMedia(entity, collected.media);
                     }
+                } else if (media != null) {
+                    collectMedia(media, collected.media);
+                }
+                String quotedText = PornFilterModelBridges.getCanonicalText(repostedCanonical);
+                if (quotedText != null && !quotedText.trim().isEmpty()) {
+                    collected.quotedText = quotedText;
                 }
             }
         } catch (Throwable error) {

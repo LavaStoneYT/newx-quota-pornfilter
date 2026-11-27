@@ -30,6 +30,14 @@ public final class PornFilterModelBridges {
         return null;
     }
 
+    /**
+     * Reads the text field of a canonical post object directly (for reposted/quoted posts),
+     * or null when the bridge is inert.
+     */
+    public static String getCanonicalText(Object canonicalPost) {
+        return null;
+    }
+
     public static boolean isImageMedia(Object media) {
         return false;
     }
@@ -67,7 +75,12 @@ public final class PornFilterModelBridges {
         return null;
     }
 
-    /** Writes the interstitial gate field on the contextual post model. */
+    /** Reads the interstitial gate field of the contextual post model, or null when unset. */
+    public static Object getPostInterstitial(Object contextualPost) {
+        return null;
+    }
+
+    /** Writes the interstitial gate field on the contextual post model (null clears it). */
     public static void setPostInterstitial(Object contextualPost, Object value) {
     }
 }

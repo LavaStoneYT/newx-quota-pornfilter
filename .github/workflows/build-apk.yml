@@ -1,0 +1,364 @@
+name: Build and patch APK
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+      - dev
+
+permissions:
+  contents: write
+  packages: read
+
+env:
+  # Stock bundle pinned by APKMirror release slug, size, and sha256 (from the
+  # piko-quota-ci stock-12-41-0-prod-01 release) so a mirror mixup fails loudly.
+  APKM_SLUG: 12-41-0-prod-01
+  APKM_SHA256: 6c5814fa248dd14f9556fc55027411af1ccabd52eb4f92f07fbc41a3c7de52d0
+  APKM_BYTES: "122564900"
+  # The CLI revision the v1.0.0 bundle was patched with (known-good for this patch set).
+  MORPHE_CLI_VERSION: "1.19.0"
+  PATCHER_MAX_HEAP_MB: "2048"
+
+jobs:
+  build-and-patch:
+    name: Build bundle and patch stock APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Accept Android SDK licenses (preinstalled on ubuntu-latest)
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+
+      - name: Validate sources (tests, resolvers, descriptors, strings)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./gradlew :patches:test :patches:lintNewxResolvers :patches:checkExtensionDescriptors :patches:checkStringResources --no-daemon
+
+      - name: Build patch bundle
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./gradlew clean buildAndroid --no-daemon
+
+      - name: Collect bundle
+        run: |
+          ls -la patches/build/libs/
+          MPP="$(ls patches/build/libs/patches-*.mpp | head -n1)"
+          test -n "$MPP"
+          cp "$MPP" "$RUNNER_TEMP/patches.mpp"
+          echo "mpp=$(basename "$MPP")" >> "$GITHUB_ENV"
+
+      - name: Fetch stock X bundle from APKMirror
+        run: |
+          python3 - <<'PY'
+          import hashlib, html as H, os, re, sys, urllib.request, urllib.error, http.cookiejar
+          BASE = "https://www.apkmirror.com"
+          UA = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
+          cj = http.cookiejar.CookieJar()
+          opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+          def get(url, referer=None):
+              headers = {"User-Agent": UA, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.5"}
+              if referer: headers["Referer"] = referer
+              try:
+                  with opener.open(urllib.request.Request(url, headers=headers), timeout=60) as r:
+                      return r.status, r.read().decode("utf-8", "replace")
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read()[:1500].decode("utf-8", "replace")
+          def hrefs(page, pattern):
+              return [H.unescape(m) for m in re.findall(r'href="(%s)"' % pattern, page)]
+          slug, dest = os.environ["APKM_SLUG"], os.environ["RUNNER_TEMP"] + "/stock.apkm"
+          release = None
+          for path in ("/apk/x-corp/twitter/", "/apk/x-corp/twitter/twitter-10-1-0-release-0-release/"):
+              status, page = get(BASE + path)
+              print(f"::notice::listing {path} HTTP {status} ({len(page)} chars)")
+              if status != 200: continue
+              candidates = sorted(set(hrefs(page, r"/apk/x-corp/twitter/[^\"]*" + re.escape(slug) + "[^\"]*")))
+              for candidate in candidates:
+                  if candidate.rstrip("/").endswith("-release"):
+                      release = BASE + candidate
+                      break
+              if release: break
+          if not release: sys.exit("could not locate release page for " + slug)
+          print("::notice::release page: " + release)
+          status, page = get(release)
+          if status != 200: sys.exit(f"release page blocked/missing: HTTP {status}: {page[:300]!r}")
+          variants = sorted(set(hrefs(page, re.escape(release.replace(BASE, "")) + r"[^\"]*android-apk-download/")))
+          if not variants: sys.exit("no variant links found")
+          chosen = None
+          for variant in variants:
+              status, variant_page = get(BASE + variant, release)
+              is_bundle = "Download APK Bundle" in variant_page
+              print(f"::notice::variant {variant} HTTP {status} bundle={is_bundle}")
+              if status == 200 and (is_bundle or chosen is None):
+                  chosen = (variant, variant_page)
+                  if is_bundle: break
+          if not chosen: sys.exit("no usable variant page")
+          variant, variant_page = chosen
+          buttons = [h for h in hrefs(variant_page, r"[^\"]*/download/[^\"]*")]
+          if not buttons: sys.exit("download button not found")
+          status, download_page = get(BASE + buttons[0] if buttons[0].startswith("/") else buttons[0], BASE + variant)
+          links = hrefs(download_page, r"[^\"]*download\.php\?[^\"]*")
+          if not links: sys.exit("final download link not found")
+          url = BASE + links[0] if links[0].startswith("/") else links[0]
+          request = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": BASE + buttons[0]})
+          sha = hashlib.sha256(); total = 0
+          with opener.open(request, timeout=900) as response, open(dest, "wb") as out:
+              while True:
+                  chunk = response.read(1 << 20)
+                  if not chunk: break
+                  out.write(chunk); sha.update(chunk); total += len(chunk)
+          print(f"::notice::downloaded {total} bytes sha256={sha.hexdigest()}")
+          if str(total) != os.environ["APKM_BYTES"] or sha.hexdigest() != os.environ["APKM_SHA256"]:
+              sys.exit(f"stock bundle fingerprint mismatch: bytes={total} sha256={sha.hexdigest()}")
+          print("stock bundle fingerprint verified")
+          PY
+
+      - name: Download Morphe CLI
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/morphe-desktop.jar" \
+            "https://github.com/MorpheApp/morphe-desktop/releases/download/v${MORPHE_CLI_VERSION}/morphe-desktop-${MORPHE_CLI_VERSION}-all.jar"
+          ls -la "$RUNNER_TEMP/morphe-desktop.jar"
+
+      - name: Patch stock bundle (unsigned)
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          java -Xmx${PATCHER_MAX_HEAP_MB}m -jar morphe-desktop.jar patch \
+            -p patches.mpp \
+            --exclusive \
+            -e "NewX: Remove ads" \
+            -e "NewX: Browse tweet object" \
+            -e "NewX: Customize inline actions" \
+            -e "NewX: Unlock downloads" \
+            -e "NewX: Hide new posts pill" \
+            -e "NewX: Customize navigation bar" \
+            -e "NewX: Hide premium upsell" \
+            -e "NewX: Unlock color customization" \
+            -e "NewX: Disable blur effects" \
+            -e "NewX: Hide compose button" \
+            -e "NewX: Hide post dividers" \
+            -e "NewX: Customize drawer items" \
+            -e "NewX: Hide Spaces bar" \
+            -e "NewX: Feature switch overrides" \
+            -e "NewX: Enable quality-of-life feature flags" \
+            -e "NewX: Show sensitive media" \
+            -e "NewX: Hide Discover more" \
+            -e "NewX: Hide who to follow" \
+            -e "NewX: Hide AI-generated posts" \
+            -e "NewX: Hide posts by verified account type" \
+            -e "NewX: Set default media tab" \
+            -e "NewX: Gallery profile Photos tab" \
+            -e "NewX: Set default profile post sorting" \
+            -e "NewX: Custom font" \
+            -e "NewX: Custom sharing domain" \
+            -e "NewX: Remove share tracking parameters" \
+            -e "NewX: Permanent share links" \
+            -e "NewX: Inline download button" \
+            -e "NewX: Redirect downloads to chosen folder" \
+            -e "NewX: Theme" \
+            -e "NewX: Set default reply sorting" \
+            -e "NewX: Server error logging" \
+            -e "NewX: Crash logs" \
+            -e "NewX: Filter posts by keyword" \
+            -e "NewX: Filter For You by topic" \
+            -e "NewX: Hide timeline tabs bar" \
+            -e "NewX: Customize timeline tabs" \
+            -e "NewX: Disable video player scrolling" \
+            -e "NewX: Restore video picture-in-picture" \
+            -e "NewX: Disable automatic timeline refresh" \
+            -e "NewX: Restore timeline position" \
+            -e "NewX: Open canonical URLs" \
+            -e "NewX: Restore Twitter branding" \
+            -e "NewX: Hide post reply bar" \
+            -e "NewX: Hide post author actions" \
+            -e "NewX: Show poll results" \
+            -e "NewX: Translator" \
+            -e "NewX: Customize post menu items" \
+            -e "NewX: Customize media menu items" \
+            -e "NewX: Customize profile tabs" \
+            -e "NewX: Restore pinned home tab" \
+            -e "NewX: Daily post quota" \
+            -e "NewX: Porn-trigger filter" \
+            --striplibs=arm64-v8a \
+            --force \
+            --unsigned \
+            -o "$RUNNER_TEMP/twitter-patched-unsigned.apk" \
+            -- \
+            "$RUNNER_TEMP/stock.apkm" 2>&1 | tee "$RUNNER_TEMP/patch-log.txt"
+
+      - name: Collect patch report
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -uo pipefail
+          RESULT="$(ls -1 ./*.json 2>/dev/null | grep -viE 'gradle|settings' | head -n1 || true)"
+          if [ -z "$RESULT" ]; then
+            printf '{"source": "patch-log.txt", "patches": "see patch-log.txt"}\n' > patching-result.json
+          else
+            cp "$RESULT" patching-result.json
+          fi
+          ls -la "$RUNNER_TEMP"
+
+      - name: Generate signing keystore and sign
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          keytool -genkeypair -v \
+            -keystore ci.keystore \
+            -storepass android -keypass android \
+            -alias ci -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=NewX Quota Pornfilter CI" \
+            -storetype PKCS12
+          BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n1)"
+          echo "using build-tools: $BUILD_TOOLS"
+          "$BUILD_TOOLS/zipalign" -f 4 twitter-patched-unsigned.apk twitter-patched.apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks ci.keystore --ks-pass pass:android --key-pass pass:android \
+            --out twitter-patched.apk.tmp twitter-patched.apk
+          mv twitter-patched.apk.tmp twitter-patched.apk
+          "$BUILD_TOOLS/apksigner" verify --print-certs twitter-patched.apk | head -20
+          sha256sum twitter-patched.apk patches.mpp > artifacts.sha256
+          ls -la
+
+      - name: Upload patched artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: patched-artifacts
+          path: |
+            ${{ runner.temp }}/twitter-patched.apk
+            ${{ runner.temp }}/patches.mpp
+            ${{ runner.temp }}/patching-result.json
+            ${{ runner.temp }}/patch-log.txt
+            ${{ runner.temp }}/artifacts.sha256
+          retention-days: 7
+          if-no-files-found: error
+
+  emulator-check:
+    name: Install and launch on x86_64 emulator
+    needs: build-and-patch
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download patched artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: patched-artifacts
+
+      - name: Set up Android emulator
+        run: |
+          set -euo pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platform-tools" "emulator" "system-images;android-34;google_apis;x86_64" >/dev/null
+          echo "no" | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
+            --name ci --package "system-images;android-34;google_apis;x86_64" --device pixel_6
+
+      - name: Boot emulator
+        run: |
+          set -euo pipefail
+          nohup "$ANDROID_HOME/emulator/emulator" -avd ci -no-window -no-audio -no-boot-anim \
+            -gpu swiftshader_indirect -accel on >/tmp/emulator.log 2>&1 &
+          adb wait-for-device
+          for i in $(seq 1 60); do
+            BOOTED="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')"
+            if [ "$BOOTED" = "1" ]; then echo "booted after about $((i * 10))s"; exit 0; fi
+            sleep 10
+          done
+          echo "emulator did not boot in time"; tail -40 /tmp/emulator.log; exit 1
+
+      - name: Install and launch the patched app
+        run: |
+          set -uo pipefail
+          adb install -r twitter-patched.apk 2>&1 | tee /tmp/install.log
+          adb logcat -c || true
+          adb shell am start -n com.twitter.android/.StartActivity || \
+            adb shell monkey -p com.twitter.android -c android.intent.category.LAUNCHER 1
+          sleep 45
+          {
+            echo "=== install ==="
+            cat /tmp/install.log
+            echo
+            echo "=== process ==="
+            adb shell pidof com.twitter.android || echo "process not running"
+            echo
+            echo "=== piko/morphe/newx logcat lines ==="
+            adb logcat -d 2>/dev/null | grep -iE "piko|morphe|newx" | tail -120 || echo "no matching lines"
+            echo
+            echo "=== crash lines ==="
+            adb logcat -d 2>/dev/null | grep -iE "FATAL EXCEPTION|AndroidRuntime.*com.twitter" | tail -40 || echo "no crash lines"
+          } | tee emulator-report.txt
+
+      - name: Capture screenshot
+        run: adb exec-out screencap -p > emulator-screen.png || true
+
+      - name: Upload emulator evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-evidence
+          path: |
+            emulator-report.txt
+            emulator-screen.png
+            /tmp/install.log
+          retention-days: 7
+          if-no-files-found: error
+
+  release:
+    name: Publish CI prerelease
+    needs: [build-and-patch, emulator-check]
+    if: always() && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.ref == 'fix/timeline-gates-verifyerror')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+
+      - name: Assemble release notes
+        run: |
+          set -uo pipefail
+          {
+            echo "## CI build from $(echo "${{ github.sha }}" | cut -c1-10)"
+            echo
+            echo "Build job: ${{ needs.build-and-patch.result }} | Emulator job: ${{ needs.emulator-check.result }}"
+            echo
+            echo "### Patch report"
+            echo '```'
+            cat patched-artifacts/patching-result.json 2>/dev/null || echo "missing"
+            cat patched-artifacts/artifacts.sha256 2>/dev/null || true
+            echo '```'
+            echo
+            echo "### Patch log (tail)"
+            echo '```'
+            tail -80 patched-artifacts/patch-log.txt 2>/dev/null || echo "missing"
+            echo '```'
+            echo
+            echo "### Emulator check (x86_64: install/launch/extension-init only — X's ARM-only native libraries cannot render on x86)"
+            echo '```'
+            head -160 emulator-evidence/emulator-report.txt 2>/dev/null || echo "missing"
+            echo '```'
+            echo
+            echo "Signing: fresh CI keystore (PKCS12, keytool-generated). Uninstall any previous build before installing."
+          } > notes.md
+          cat notes.md
+
+      - name: Create prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="build-$(date -u +%Y%m%d%H%M)-r${{ github.run_number }}"
+          gh release create "$TAG" \
+            patched-artifacts/twitter-patched.apk \
+            patched-artifacts/patches.mpp \
+            patched-artifacts/patching-result.json \
+            patched-artifacts/patch-log.txt \
+            emulator-evidence/emulator-screen.png \
+            emulator-evidence/emulator-report.txt \
+            --prerelease \
+            --title "CI build r${{ github.run_number }} ($(echo '${{ github.sha }}' | cut -c1-7))" \
+            --notes-file notes.md
