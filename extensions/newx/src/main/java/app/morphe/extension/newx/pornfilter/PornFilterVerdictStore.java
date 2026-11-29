@@ -9,14 +9,22 @@ import org.json.JSONObject;
 import app.morphe.extension.shared.Utils;
 
 /**
- * Persistent verdict cache for the porn-trigger filter. Raw P(yes) values are stored per post
- * id and per media URL so threshold changes never require rescans, and failed scans keep a
- * bounded attempt counter with a next-retry timestamp for backoff.
+ * Persistent verdict cache for the porn-trigger filter. Raw max-question P(yes) values are
+ * stored per post id and per media URL so threshold changes never require rescans, and
+ * failed scans keep a bounded attempt counter with a next-retry timestamp for backoff.
+ *
+ * <p>The blob is versioned: bumping {@link #KEY_BLOB} discards verdicts computed under an
+ * older decision-question set, so every post is re-scanned once after the questions change.
  */
 final class PornFilterVerdictStore {
 
     private static final String PREFS_NAME = "newx_pornfilter_verdicts";
-    private static final String KEY_BLOB = "blob_v1";
+    /**
+     * v2: verdicts from the multi-question decision set (explicit / nudity / suggestive /
+     * promo, max-aggregated). v1 verdicts used the single broad question and must not be
+     * reused as-is.
+     */
+    private static final String KEY_BLOB = "blob_v2";
     private static final int MAX_POST_VERDICTS = 3000;
     private static final int MAX_MEDIA_VERDICTS = 3000;
 
@@ -79,7 +87,8 @@ final class PornFilterVerdictStore {
     Double mediaVerdict(String mediaKey) {
         synchronized (LOCK) {
             if (!media.has(mediaKey)) return null;
-            return media.optDouble(mediaKey);
+            double value = media.optDouble(mediaKey);
+            return Double.isNaN(value) ? null : value;
         }
     }
 

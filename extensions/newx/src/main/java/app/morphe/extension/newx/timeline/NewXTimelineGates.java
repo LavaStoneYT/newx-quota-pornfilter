@@ -14,7 +14,7 @@ import app.morphe.extension.newx.pornfilter.PornFilterGate;
  * Combined opt-in timeline gates ("Daily post quota" and "Porn-trigger filter").
  *
  * <p>The patch installs one hook at the head of the timeline success constructor, passing the
- * timeline type label and the raw items list here. When either gate is configured the hook first
+ * timeline type model and the raw items list here. When either gate is configured the hook first
  * runs the shared single-pass {@link NewXTimelineFilter#filterTimelineItems(Object)} (so
  * keyword/verified-type/AI-source filtering is applied before counting), then applies the porn
  * gate and finally the quota gate. The already-installed base filter hook re-runs afterwards on
@@ -32,11 +32,22 @@ public final class NewXTimelineGates {
     private NewXTimelineGates() {
     }
 
-    /** Entry point installed by the timeline gates patch. Must never throw. */
-    public static Object applyGates(String timelineType, Object timelineItems) {
+    /**
+     * Entry point installed by the timeline gates patch. Must never throw.
+     *
+     * <p>X 12.41 passes the timeline type as a typed model (the Kotlin enum
+     * {@code com.x.models.timelines.v}: FOR_YOU, FOLLOWING, SEARCH_TOP, ...), not a raw
+     * label. The stable surface name is derived here: {@link Enum#name()} is final on
+     * java.lang.Enum, so it always returns the constant name even when the app overrides
+     * toString() with a display string; non-enum models fall back to String.valueOf.
+     */
+    public static Object applyGates(Object timelineTypeModel, Object timelineItems) {
         try {
-            if (timelineType != null && OBSERVED_TIMELINE_TYPES.add(timelineType)) {
-                Log.d(TAG, "observed timeline type: " + timelineType);
+            if (timelineTypeModel != null) {
+                String timelineType = timelineName(timelineTypeModel);
+                if (OBSERVED_TIMELINE_TYPES.add(timelineType)) {
+                    Log.d(TAG, "observed timeline type: " + timelineType);
+                }
             }
             if (timelineItems == null) return null;
 
@@ -53,7 +64,7 @@ public final class NewXTimelineGates {
                 filtered = PornFilterGate.apply(filtered);
             }
             if (quotaActive && filtered instanceof Iterable<?>) {
-                filtered = DailyQuotaGate.apply(timelineType, filtered);
+                filtered = DailyQuotaGate.apply(timelineTypeModel, filtered);
             }
             return filtered;
         } catch (Throwable error) {
@@ -61,6 +72,18 @@ public final class NewXTimelineGates {
             Log.e(TAG, "timeline gate failure; failing open", error);
             return timelineItems;
         }
+    }
+
+    /**
+     * Stable name of the timeline type model: the enum constant name when the model is a
+     * java.lang.Enum (Kotlin enums compile to those), otherwise its string form. Derived
+     * through the framework Enum API only, so no app class is referenced at runtime.
+     */
+    static String timelineName(Object timelineTypeModel) {
+        if (timelineTypeModel instanceof Enum<?> enumValue) {
+            return enumValue.name();
+        }
+        return String.valueOf(timelineTypeModel);
     }
 
     /** Visits every timeline post reachable from the items tree, in display order. */

@@ -14,6 +14,11 @@ import app.morphe.extension.newx.pornfilter.PornFilterGate;
  * (after keyword/verified-type/AI-source/porn filtering), and truncates the timeline once the
  * daily quota is exhausted. "For You" and "Following" share the home counter; Search has its own
  * counter. A quota of 0 disables the gate for that surface.
+ *
+ * <p>Surface classification uses the timeline type model's stable enum-constant name (see
+ * {@link NewXTimelineGates#timelineName}): FOR_YOU / FOLLOWING / RANKED_FOLLOWING map to the
+ * home scope, SEARCH_* to the search scope, and anything else (profiles, lists, bookmarks,
+ * notifications, ...) is left untouched by design.
  */
 public final class DailyQuotaGate {
 
@@ -22,7 +27,6 @@ public final class DailyQuotaGate {
 
     static final String SCOPE_HOME = "home";
     static final String SCOPE_SEARCH = "search";
-    private static final String WHO_TO_FOLLOW_HINT = "whotofollow";
     private static final String TAG = "NewXDailyQuota";
 
     private DailyQuotaGate() {
@@ -44,16 +48,27 @@ public final class DailyQuotaGate {
         }
     }
 
-    /** Maps the raw timeline type label to a quota scope: home, search, or null (not counted). */
-    static String classify(String timelineType) {
-        String label = timelineType == null ? "" : timelineType.toLowerCase(Locale.ROOT);
-        if (label.contains(SCOPE_HOME)) return SCOPE_HOME;
-        if (label.contains(SCOPE_SEARCH)) return SCOPE_SEARCH;
+    /**
+     * Maps the timeline type model's stable name to a quota scope: home, search, or null (not
+     * counted). Unknown-but-plausible home/search variants still classify through their
+     * contains-checks; everything else stays untouched (fail-safe, logged once per type by
+     * the gate orchestrator).
+     */
+    static String classify(Object timelineTypeModel) {
+        String label = NewXTimelineGates.timelineName(timelineTypeModel);
+        if (label == null) return null;
+        String value = label.toLowerCase(Locale.ROOT);
+        // X 12.41 enum constants: FOR_YOU, FOLLOWING, RANKED_FOLLOWING for home surfaces and
+        // SEARCH_TOP / SEARCH_LATEST / ... for search surfaces.
+        if (value.contains("for_you") || value.contains("following") || value.contains("home")) {
+            return SCOPE_HOME;
+        }
+        if (value.contains("search")) return SCOPE_SEARCH;
         return null;
     }
 
-    static Object apply(String timelineType, Object timelineItems) {
-        String scope = classify(timelineType);
+    static Object apply(Object timelineTypeModel, Object timelineItems) {
+        String scope = classify(timelineTypeModel);
         if (scope == null) return timelineItems;
         int quota = quotaFor(SCOPE_HOME.equals(scope) ? HOME_QUOTA_KEY : SEARCH_QUOTA_KEY);
         if (quota <= 0) return timelineItems;
@@ -65,17 +80,16 @@ public final class DailyQuotaGate {
         DailyQuotaStore store = DailyQuotaStore.shared();
         int remaining = quota - store.count(scope);
         boolean endReached = remaining <= 0;
-        List<Object> kept = new ArrayList<>(entries.size());
+        int keptCount = 0;
         List<String> newlyCounted = new ArrayList<>();
 
         for (Object entry : entries) {
             if (endReached) {
-                // Past the quota point: only "Who to follow" modules survive on the home surface
-                // (the native end-of-feed module); everything else, including pagination
-                // cursors, is dropped so neither rendering nor pagination can continue.
-                if (SCOPE_HOME.equals(scope) && isWhoToFollowModule(entry)) {
-                    kept.add(entry);
-                }
+                // Past the quota point everything is dropped, including pagination cursors, so
+                // neither rendering nor pagination can continue. X's native "Who to follow"
+                // end-of-feed module is dropped too: the timeline items are a kotlinx
+                // ImmutableList and only a contiguous prefix keeps the correct runtime type
+                // (see immutablePrefix); QuotaEndCard still shows the end-of-quota card.
                 continue;
             }
 
@@ -94,7 +108,7 @@ public final class DailyQuotaGate {
             }
             remaining -= fresh.size();
             newlyCounted.addAll(fresh);
-            kept.add(entry);
+            keptCount++;
         }
 
         if (!newlyCounted.isEmpty()) {
@@ -105,16 +119,24 @@ public final class DailyQuotaGate {
             showEndCard(scope, store);
         }
 
-        if (kept.size() == entries.size()) return timelineItems;
-        if (kept.isEmpty()) return java.util.Collections.emptyList();
-        return kept;
+        if (keptCount == entries.size()) return timelineItems;
+        return immutablePrefix(timelineItems, keptCount);
     }
 
-    private static boolean isWhoToFollowModule(Object entry) {
-        if (!NewXTimelineGates.modelIsModule(entry)) return false;
-        String entryId = NewXTimelineGates.modelModuleEntryId(entry);
-        if (entryId == null) return false;
-        return entryId.toLowerCase(Locale.ROOT).contains(WHO_TO_FOLLOW_HINT);
+    /**
+     * Returns a contiguous prefix of the timeline items that keeps the original list's runtime
+     * type: X stores the items as a kotlinx ImmutableList, and only its own subList views (or
+     * the original list) are assignable to that type — plain java.util List wrappers are not.
+     */
+    private static Object immutablePrefix(Object timelineItems, int prefixLength) {
+        try {
+            return timelineItems.getClass()
+                    .getMethod("subList", int.class, int.class)
+                    .invoke(timelineItems, 0, prefixLength);
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            Log.e(TAG, "failed to truncate timeline items; failing open", error);
+            return timelineItems;
+        }
     }
 
     private static List<String> entryPostIds(Object entry) {

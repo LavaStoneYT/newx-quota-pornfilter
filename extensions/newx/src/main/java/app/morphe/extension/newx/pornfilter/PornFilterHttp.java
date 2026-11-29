@@ -15,31 +15,66 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Model clients for the porn-trigger filter.
  *
  * <ul>
  *   <li>Text/images: Google AI Studio {@code gemini-decision-1} through the Gemini Decisions API
- *       ({@code POST /v1beta/decisions}); the model's native per-question probability is read from
- *       {@code answers.porn.noul}.</li>
+ *       ({@code POST /v1beta/decisions}); each question's native probability is read from
+ *       {@code answers.<id>.noul}.</li>
  *   <li>Fallback for error/timeout/429/5xx, and video/animated GIF scanning:
  *       Cloudflare Workers AI {@code @cf/cloudflare/clef} and {@code @cf/cloudflare/clef-omni}
  *       via the REST inference endpoint, using the same decision question schema.</li>
  * </ul>
  *
- * <p>Every request uses short timeouts; failures return null so the caller can fail closed with
- * backoff. Credentials are never logged.
+ * <p>Every post is evaluated by a set of focused yes/no questions (explicit acts, nudity,
+ * suggestiveness, adult-content promotion) and the answer is the <b>maximum</b> probability
+ * across the questions, so a post is flagged when any one dimension fires while each question
+ * stays narrow enough to keep unrelated content at its baseline. Every request uses short
+ * timeouts; failures return null so the caller can fail closed with backoff. Credentials are
+ * never logged.
  */
 final class PornFilterHttp {
 
     private static final String TAG = "NewXPornFilterHttp";
-    private static final String QUESTION_ID = "porn";
-    private static final String QUESTION_INSTRUCTIONS =
-            "Could this be a porn trigger (explicit, nude or sexually suggestive)?";
     private static final int CONNECT_TIMEOUT_MS = 4000;
     private static final int READ_TIMEOUT_MS = 8000;
     private static final int MAX_RESPONSE_BYTES = 1 << 20;
+
+    /**
+     * Decision questions answered for every scanned post. Ids are opaque keys in the
+     * request/response maps; instructions are the classification contract. Calibrated live
+     * against clef: unrelated content answers at or below ~0.09 on every question, while
+     * explicit, suggestive, and promotional content answers well above 0.2.
+     */
+    private static final String[][] DECISION_QUESTIONS = {
+            {
+                    "explicit",
+                    "Does this content contain or describe explicit sexual activity "
+                            + "(sexual acts, genitalia, or pornography, including drawn, animated, "
+                            + "or AI-generated forms)?",
+            },
+            {
+                    "nudity",
+                    "Does this content contain or describe nudity or partial nudity "
+                            + "(toplessness, exposed intimate areas, or see-through clothing)?",
+            },
+            {
+                    "suggestive",
+                    "Is this content sexually suggestive (sexual posing or gestures, lingerie or "
+                            + "underwear presented in a sexualized way, sexual innuendo, explicitly "
+                            + "sexual language, or fetish material)? Ordinary swimwear, fitness, "
+                            + "sports, medical, or educational contexts are not suggestive.",
+            },
+            {
+                    "promo",
+                    "Does this content promote, solicit, or link to adult sexual content "
+                            + "(OnlyFans, Fansly, adult websites, escort or sexual services, or "
+                            + "selling or requesting explicit media)?",
+            },
+    };
 
     private PornFilterHttp() {
     }
@@ -71,7 +106,11 @@ final class PornFilterHttp {
         }
     }
 
-    /** Native P(yes) from gemini-decision-1; null on failure. */
+    /**
+     * Maximum P(yes) over all decision questions from gemini-decision-1; null on failure or
+     * when no question was answered. Missing individual questions are tolerated so a model
+     * that answers a subset still produces a usable verdict.
+     */
     static Double geminiDecide(String apiKey, List<Block> blocks) {
         try {
             JSONObject body = new JSONObject();
@@ -97,17 +136,17 @@ final class PornFilterHttp {
             JSONObject parsed = new JSONObject(response);
             JSONObject answers = parsed.optJSONObject("answers");
             if (answers == null) return null;
-            JSONObject answer = answers.optJSONObject(QUESTION_ID);
-            if (answer == null) return null;
-            double pYes = answer.optDouble("noul", Double.NaN);
-            return Double.isNaN(pYes) ? null : pYes;
+            return maxAnswerProbability(answers);
         } catch (Throwable error) {
             Log.e(TAG, "gemini decision failed", error);
             return null;
         }
     }
 
-    /** Native P(yes) from a Cloudflare clef family model; null on failure. */
+    /**
+     * Maximum P(yes) over all decision questions from a Cloudflare clef-family model; null
+     * on failure or when no question was answered.
+     */
     static Double clefDecide(
             String account,
             String token,
@@ -168,13 +207,7 @@ final class PornFilterHttp {
                 answers = responseNode == null ? null : responseNode.optJSONObject("answers");
             }
             if (answers == null) return null;
-            JSONObject answer = answers.optJSONObject(QUESTION_ID);
-            if (answer == null) return null;
-            double pYes = answer.optDouble("noul", Double.NaN);
-            if (Double.isNaN(pYes)) {
-                pYes = answer.optDouble("probability", Double.NaN);
-            }
-            return Double.isNaN(pYes) ? null : pYes;
+            return maxAnswerProbability(answers);
         } catch (Throwable error) {
             Log.e(TAG, "clef decision failed", error);
             return null;
@@ -182,12 +215,36 @@ final class PornFilterHttp {
     }
 
     private static JSONObject questions() throws JSONException {
-        JSONObject question = new JSONObject();
-        question.put("type", "noul");
-        question.put("instructions", QUESTION_INSTRUCTIONS);
         JSONObject questions = new JSONObject();
-        questions.put(QUESTION_ID, question);
+        for (String[] question : DECISION_QUESTIONS) {
+            JSONObject entry = new JSONObject();
+            entry.put("type", "noul");
+            entry.put("instructions", question[1]);
+            questions.put(question[0], entry);
+        }
         return questions;
+    }
+
+    /**
+     * Maximum probability across the decision questions. Answers may carry the native
+     * "noul" field or a generic "probability"; questions the model left out are skipped,
+     * and only a completely unanswered set counts as failure.
+     */
+    private static Double maxAnswerProbability(JSONObject answers) {
+        Double max = null;
+        for (String[] question : DECISION_QUESTIONS) {
+            JSONObject answer = answers.optJSONObject(question[0]);
+            if (answer == null) continue;
+            double probability = answer.optDouble("noul", Double.NaN);
+            if (Double.isNaN(probability)) {
+                probability = answer.optDouble("probability", Double.NaN);
+            }
+            if (Double.isNaN(probability)) continue;
+            if (max == null || probability > max) {
+                max = probability;
+            }
+        }
+        return max;
     }
 
     /** Downloads bytes (bounded); null on failure or when the body exceeds the cap. */

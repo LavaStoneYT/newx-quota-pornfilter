@@ -22,6 +22,10 @@ internal object NewXTimelineSuccessFingerprint : Fingerprint(
         val parameters = method.parameterDescriptors()
         parameters.size == 5 &&
             parameters.take(3).all(String::isObjectDescriptor) &&
-            parameters.takeLast(2).all { descriptor -> descriptor == "Z" }
+            parameters.takeLast(2).all { descriptor -> descriptor == "Z" } &&
+            // X 12.41 shape: (timelineTypeModel, immutable timeline items, refreshState, Z, Z).
+            // Pinning the immutable items parameter keeps a reshaped constructor from silently
+            // matching (a wrong match corrupts the hook's register math — see TimelineGatesPatch).
+            parameters[1].startsWith("Lkotlinx/collections/immutable/")
     },
 )

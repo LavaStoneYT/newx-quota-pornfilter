@@ -16,9 +16,11 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * Asynchronous scanning pipeline for the porn-trigger filter. Scans run as items load, on a
  * small bounded executor (concurrency cap of two), each network call using short timeouts.
- * Media verdicts are cached per URL, post verdicts are the maximum over their components, and
- * failures back off with a persisted attempt counter so unscannable posts stay hidden (fail
- * closed) while retries remain possible.
+ * Every component (post text, quoted/reposted text, each media item) is answered by the
+ * multi-question decision models as a maximum P(yes) over the questions; the post verdict is
+ * the maximum over its components. Media verdicts are cached per URL, post verdicts are the
+ * maximum over their components, and failures back off with a persisted attempt counter so
+ * unscannable posts stay hidden (fail closed) while retries remain possible.
  */
 final class PornFilterScanner {
 
@@ -61,11 +63,18 @@ final class PornFilterScanner {
     static final class ScanInput {
         final String postId;
         final String text;
+        final String quotedText;
         final List<PornFilterMediaCollector.MediaRef> media;
 
-        ScanInput(String postId, String text, List<PornFilterMediaCollector.MediaRef> media) {
+        ScanInput(
+                String postId,
+                String text,
+                String quotedText,
+                List<PornFilterMediaCollector.MediaRef> media
+        ) {
             this.postId = postId;
             this.text = text;
+            this.quotedText = quotedText;
             this.media = media;
         }
     }
@@ -75,7 +84,7 @@ final class PornFilterScanner {
         PornFilterVerdictStore verdicts = PornFilterVerdictStore.shared();
         if (verdicts.postVerdict(input.postId) != null) return;
         if (!verdicts.scanAllowed(input.postId, MAX_ATTEMPTS)) return;
-        boolean hasContent = (input.text != null && !input.text.trim().isEmpty())
+        boolean hasContent = hasText(input.text) || hasText(input.quotedText)
                 || (input.media != null && !input.media.isEmpty());
         if (!hasContent) {
             // Nothing to scan; treat as clean so placeholders do not stick forever.
@@ -98,6 +107,10 @@ final class PornFilterScanner {
         });
     }
 
+    private static boolean hasText(String value) {
+        return value != null && !value.trim().isEmpty();
+    }
+
     private void scan(ScanInput input) {
         PornFilterVerdictStore verdicts = PornFilterVerdictStore.shared();
         PornFilterSettings settings = PornFilterSettings.current();
@@ -105,10 +118,9 @@ final class PornFilterScanner {
         boolean anyComponent = false;
         boolean anyFailure = false;
 
-        String text = input.text == null ? "" : input.text.trim();
-        if (!text.isEmpty()) {
+        if (hasText(input.text) || hasText(input.quotedText)) {
             anyComponent = true;
-            Double pYes = scanText(settings, text);
+            Double pYes = scanText(settings, input.text, input.quotedText);
             if (pYes == null) {
                 anyFailure = true;
             } else {
@@ -124,7 +136,7 @@ final class PornFilterScanner {
                     overall.set(Math.max(overall.get(), cached));
                     continue;
                 }
-                Double pYes = scanMedia(settings, text, ref);
+                Double pYes = scanMedia(settings, input.text, input.quotedText, ref);
                 if (pYes == null) {
                     anyFailure = true;
                     continue;
@@ -149,10 +161,10 @@ final class PornFilterScanner {
         verdicts.putPostVerdict(input.postId, overall.get());
     }
 
-    /** Text component: gemini-decision-1 primary, clef fallback. */
-    private Double scanText(PornFilterSettings settings, String text) {
-        List<PornFilterHttp.Block> blocks = new ArrayList<>();
-        blocks.add(PornFilterHttp.Block.text(contextFor(text)));
+    /** Text component (post text + quoted/reposted text): gemini-decision-1 primary, clef fallback. */
+    private Double scanText(PornFilterSettings settings, String text, String quotedText) {
+        List<PornFilterHttp.Block> blocks = textBlocks(text, quotedText);
+        if (blocks.isEmpty()) return null;
         if (settings.geminiUsable()) {
             Double pYes = PornFilterHttp.geminiDecide(settings.geminiKey(), blocks);
             if (pYes != null) return pYes;
@@ -168,7 +180,12 @@ final class PornFilterScanner {
     }
 
     /** Image or video component: clef-omni for video/GIF, gemini-then-clef for images. */
-    private Double scanMedia(PornFilterSettings settings, String text, PornFilterMediaCollector.MediaRef ref) {
+    private Double scanMedia(
+            PornFilterSettings settings,
+            String text,
+            String quotedText,
+            PornFilterMediaCollector.MediaRef ref
+    ) {
         boolean videoLike = ref.videoLike && isVideoMime(ref.contentTypeHint);
         if (videoLike) {
             if (!settings.clefUsable()) {
@@ -184,7 +201,7 @@ final class PornFilterScanner {
                     settings.cloudflareAccount(),
                     settings.cloudflareToken(),
                     "@cf/cloudflare/clef-omni",
-                    blocksFor(text, bytes, mime));
+                    blocksFor(text, quotedText, bytes, mime));
         }
         byte[] bytes = PornFilterHttp.download(ref.url, MAX_IMAGE_BYTES);
         if (bytes == null) return null;
@@ -192,7 +209,7 @@ final class PornFilterScanner {
             byte[] normalized = downscale(bytes);
             Double pYes = PornFilterHttp.geminiDecide(
                     settings.geminiKey(),
-                    blocksFor(text, normalized, "image/jpeg"));
+                    blocksFor(text, quotedText, normalized, "image/jpeg"));
             if (pYes != null) return pYes;
         }
         if (settings.clefUsable()) {
@@ -200,7 +217,7 @@ final class PornFilterScanner {
                     settings.cloudflareAccount(),
                     settings.cloudflareToken(),
                     "@cf/cloudflare/clef",
-                    blocksFor(text, downscale(bytes), "image/jpeg"));
+                    blocksFor(text, quotedText, downscale(bytes), "image/jpeg"));
         }
         return null;
     }
@@ -211,19 +228,33 @@ final class PornFilterScanner {
         return mime.contains("mp4") || mime.contains("webm") || mime.contains("video");
     }
 
-    private static List<PornFilterHttp.Block> blocksFor(String text, byte[] data, String mime) {
+    /** Text blocks for the post and its quoted/reposted content, each labeled for the model. */
+    private static List<PornFilterHttp.Block> textBlocks(String text, String quotedText) {
         List<PornFilterHttp.Block> blocks = new ArrayList<>();
-        if (text != null && !text.isEmpty()) {
-            blocks.add(PornFilterHttp.Block.text(contextFor(text)));
+        if (hasText(text)) {
+            blocks.add(PornFilterHttp.Block.text(contextFor("X post text", text)));
         }
+        if (hasText(quotedText)) {
+            blocks.add(PornFilterHttp.Block.text(contextFor("Quoted post text", quotedText)));
+        }
+        return blocks;
+    }
+
+    private static List<PornFilterHttp.Block> blocksFor(
+            String text,
+            String quotedText,
+            byte[] data,
+            String mime
+    ) {
+        List<PornFilterHttp.Block> blocks = textBlocks(text, quotedText);
         blocks.add(mime.startsWith("video")
                 ? PornFilterHttp.Block.video(data, mime)
                 : PornFilterHttp.Block.image(data, mime));
         return blocks;
     }
 
-    private static String contextFor(String text) {
-        return "X post text: " + text;
+    private static String contextFor(String label, String text) {
+        return label + ": " + text;
     }
 
     /** Downscales image bytes to bounded dimensions and re-encodes as JPEG. */
