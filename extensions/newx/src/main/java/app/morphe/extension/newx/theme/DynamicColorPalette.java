@@ -5,6 +5,7 @@ import android.content.res.AssetManager;
 import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.os.Build;
+import android.util.Log;
 
 import java.lang.ref.WeakReference;
 import java.util.HashMap;
@@ -13,7 +14,11 @@ import java.util.Map;
 import app.morphe.extension.shared.Utils;
 import app.morphe.extension.crimera.settings.SettingsRegistry;
 
-/** Builds packed Compose sRGB colors from the host application's Material You resources. */
+/**
+ * Builds packed Compose sRGB colors from the host application's Material You resources,
+ * falling back to the Android 12 framework tonal palettes (and, as a last resort, the static
+ * Material 3 baseline) when the host does not ship them.
+ */
 public final class DynamicColorPalette {
     public static final int PRIMARY = 0;
     public static final int PRIMARY_TEXT = 1;
@@ -70,6 +75,85 @@ public final class DynamicColorPalette {
     private static final String DARK_ON_SURFACE_VARIANT = "m3_sys_color_dynamic_dark_on_surface_variant";
     private static final String DARK_OUTLINE = "m3_sys_color_dynamic_dark_outline";
     private static final String DARK_OUTLINE_VARIANT = "m3_sys_color_dynamic_dark_outline_variant";
+    private static final String LOG_TAG = "NewXDynamicColor";
+    /**
+     * Framework Material You equivalents of the {@code m3_sys_color_dynamic_*} roles, mirroring
+     * the Material Components values-v31 token mapping. The 12.41 host stopped shipping the MDC
+     * resources these names resolve to, so every role falls back to the framework tonal
+     * palettes that are guaranteed on Android 12+.
+     */
+    private static final Map<String, String> FRAMEWORK_DYNAMIC_FALLBACKS = new HashMap<>();
+    /**
+     * Roles whose framework equivalent is re-rendered at the role's Material tone (L*) from the
+     * {@code system_neutral2_600} base color, exactly like the framework's own {@code lStar}
+     * color adjustment: lightness is replaced while hue and chroma are kept.
+     */
+    private static final Map<String, Integer> FRAMEWORK_DYNAMIC_TONES = new HashMap<>();
+    /**
+     * Static Material 3 baseline palette used only when a role is missing from both the host
+     * and the framework, so a theme lookup degrades to a sensible color instead of crashing
+     * the host at launch.
+     */
+    private static final Map<String, Integer> BASELINE_DYNAMIC_FALLBACKS = new HashMap<>();
+
+    static {
+        // Accent roles: framework palette shades already carry the right tone.
+        putFrameworkFallback(LIGHT_PRIMARY, "system_accent1_600");
+        putFrameworkFallback(LIGHT_ON_PRIMARY, "system_accent1_0");
+        putFrameworkFallback(LIGHT_PRIMARY_CONTAINER, "system_accent1_100");
+        putFrameworkFallback(DARK_PRIMARY, "system_accent1_200");
+        putFrameworkFallback(DARK_ON_PRIMARY, "system_accent1_800");
+        putFrameworkFallback(DARK_PRIMARY_CONTAINER, "system_accent1_700");
+        // Neutral text and outline roles.
+        putFrameworkFallback(LIGHT_ON_SURFACE, "system_neutral1_900");
+        putFrameworkFallback(LIGHT_ON_SURFACE_VARIANT, "system_neutral2_700");
+        putFrameworkFallback(LIGHT_OUTLINE, "system_neutral2_500");
+        putFrameworkFallback(LIGHT_OUTLINE_VARIANT, "system_neutral2_200");
+        putFrameworkFallback(DARK_ON_SURFACE, "system_neutral1_100");
+        putFrameworkFallback(DARK_ON_SURFACE_VARIANT, "system_neutral2_200");
+        putFrameworkFallback(DARK_OUTLINE, "system_neutral2_400");
+        putFrameworkFallback(DARK_OUTLINE_VARIANT, "system_neutral2_700");
+        putFrameworkFallback(DARK_SURFACE_CONTAINER_LOW, "system_neutral2_900");
+        // Surface roles: the framework ramp has no odd tones, so they are re-rendered from the
+        // neutral-variant base color at the role's tone, matching the Material Components
+        // values-v31 definitions.
+        putToneFallback(LIGHT_SURFACE, 98);
+        putToneFallback(LIGHT_SURFACE_CONTAINER_LOW, 96);
+        putToneFallback(LIGHT_SURFACE_CONTAINER_HIGH, 92);
+        putToneFallback(DARK_SURFACE, 6);
+        putToneFallback(DARK_SURFACE_CONTAINER_HIGH, 17);
+
+        BASELINE_DYNAMIC_FALLBACKS.put(LIGHT_PRIMARY, 0xFF6750A4);
+        BASELINE_DYNAMIC_FALLBACKS.put(LIGHT_ON_PRIMARY, 0xFFFFFFFF);
+        BASELINE_DYNAMIC_FALLBACKS.put(LIGHT_PRIMARY_CONTAINER, 0xFFEADDFF);
+        BASELINE_DYNAMIC_FALLBACKS.put(LIGHT_SURFACE, 0xFFFEF7FF);
+        BASELINE_DYNAMIC_FALLBACKS.put(LIGHT_SURFACE_CONTAINER_LOW, 0xFFF7F2FA);
+        BASELINE_DYNAMIC_FALLBACKS.put(LIGHT_SURFACE_CONTAINER_HIGH, 0xFFECE6F0);
+        BASELINE_DYNAMIC_FALLBACKS.put(LIGHT_ON_SURFACE, 0xFF1D1B20);
+        BASELINE_DYNAMIC_FALLBACKS.put(LIGHT_ON_SURFACE_VARIANT, 0xFF49454F);
+        BASELINE_DYNAMIC_FALLBACKS.put(LIGHT_OUTLINE, 0xFF79747E);
+        BASELINE_DYNAMIC_FALLBACKS.put(LIGHT_OUTLINE_VARIANT, 0xFFCAC4D0);
+        BASELINE_DYNAMIC_FALLBACKS.put(DARK_PRIMARY, 0xFFD0BCFF);
+        BASELINE_DYNAMIC_FALLBACKS.put(DARK_ON_PRIMARY, 0xFF381E72);
+        BASELINE_DYNAMIC_FALLBACKS.put(DARK_PRIMARY_CONTAINER, 0xFF4F378B);
+        BASELINE_DYNAMIC_FALLBACKS.put(DARK_SURFACE, 0xFF141218);
+        BASELINE_DYNAMIC_FALLBACKS.put(DARK_SURFACE_CONTAINER_LOW, 0xFF1D1B20);
+        BASELINE_DYNAMIC_FALLBACKS.put(DARK_SURFACE_CONTAINER_HIGH, 0xFF36343B);
+        BASELINE_DYNAMIC_FALLBACKS.put(DARK_ON_SURFACE, 0xFFE6E0E9);
+        BASELINE_DYNAMIC_FALLBACKS.put(DARK_ON_SURFACE_VARIANT, 0xFFCAC4D0);
+        BASELINE_DYNAMIC_FALLBACKS.put(DARK_OUTLINE, 0xFF938F99);
+        BASELINE_DYNAMIC_FALLBACKS.put(DARK_OUTLINE_VARIANT, 0xFF49454F);
+    }
+
+    private static void putFrameworkFallback(String role, String frameworkName) {
+        FRAMEWORK_DYNAMIC_FALLBACKS.put(role, frameworkName);
+    }
+
+    private static void putToneFallback(String role, int tone) {
+        FRAMEWORK_DYNAMIC_FALLBACKS.put(role, "system_neutral2_600");
+        FRAMEWORK_DYNAMIC_TONES.put(role, tone);
+    }
+
     private static final long COMPOSE_COLOR_SPACE_MASK = 0x3FL;
     private static final long SRGB_WHITE = 0xFFFFFFFF00000000L;
     // Compose Color.Unspecified: zero components in the "None" color space (id 0x10).
@@ -522,13 +606,16 @@ public final class DynamicColorPalette {
     }
 
     private static int requiredColor(String resourceName) {
-        return requiredColor(resourceName, null);
+        return requiredColor(resourceName, FRAMEWORK_DYNAMIC_FALLBACKS.get(resourceName));
     }
 
     /**
-     * Reads an app color resource, optionally falling back to the Android 12 framework palette.
-     * 12.33 alpha.02 shrank the app's {@code material_dynamic_primary*} ramp out of its resources,
-     * but each tone is the same value as the framework's {@code system_accent1_*} color.
+     * Reads an app color resource, falling back to the Android 12 framework palette when the
+     * host does not ship it. 12.33 alpha.02 shrank the app's {@code material_dynamic_primary*}
+     * ramp out of its resources, and 12.41 dropped its {@code m3_sys_color_dynamic_*} roles as
+     * well: both resolve to the framework's {@code system_accent1_*} / {@code system_neutral*}
+     * equivalents. A role missing everywhere degrades to the static Material 3 baseline instead
+     * of crashing the host; framework tone-fallback colors are re-rendered at the role's L*.
      */
     private static int requiredColor(String resourceName, String frameworkFallbackName) {
         Context context = Utils.getContext();
@@ -539,21 +626,63 @@ public final class DynamicColorPalette {
         }
 
         Resources resources = context.getResources();
-        int resourceId = resourceId(
+        int resourceId = tryResourceId(
                 resources,
                 context.getPackageName(),
                 resourceName,
                 frameworkFallbackName
         );
-        return resources.getColor(resourceId, context.getTheme());
+        if (resourceId == 0) {
+            Integer baseline = BASELINE_DYNAMIC_FALLBACKS.get(resourceName);
+            if (baseline == null) {
+                throw new IllegalStateException(
+                        "NewX dynamic color resource is missing on Android 12+: " + resourceName
+                );
+            }
+            Log.w(
+                    LOG_TAG,
+                    "Dynamic color " + resourceName
+                            + " is missing; using the static M3 baseline value"
+            );
+            return baseline;
+        }
+        int color = resources.getColor(resourceId, context.getTheme());
+        Integer tone = FRAMEWORK_DYNAMIC_TONES.get(resourceName);
+        // A tone is only applied to framework ramp colors; host resources already carry the
+        // role's final value.
+        if (tone != null && (resourceId >>> 24) == 0x01) {
+            color = applyTone(color, tone);
+        }
+        return color;
     }
 
     /**
-     * Resolves and caches resource IDs while leaving values live through the current Theme.
-     * Configuration and AssetManager changes clear the ID map; value-only overlays keep resource
-     * IDs stable and are observed by the fresh getColor call in requiredColor.
+     * Resolves a resource ID or fails loudly; see {@link #tryResourceId} for the resolution
+     * order and the cache contract.
      */
     static int resourceId(
+            Resources resources,
+            String packageName,
+            String resourceName,
+            String frameworkFallbackName
+    ) {
+        int id = tryResourceId(resources, packageName, resourceName, frameworkFallbackName);
+        if (id == 0) {
+            throw new IllegalStateException(
+                    "NewX dynamic color resource is missing on Android 12+: " + resourceName
+            );
+        }
+        return id;
+    }
+
+    /**
+     * Resolves and caches resource IDs while leaving values live through the current Theme,
+     * reporting a miss as 0. Configuration and AssetManager changes clear the ID map;
+     * value-only overlays keep resource IDs stable and are observed by the fresh getColor call
+     * in requiredColor. Misses are cached too: they are deterministic, and uncached misses
+     * would otherwise re-run two getIdentifier calls on every composed frame.
+     */
+    static int tryResourceId(
             Resources resources,
             String packageName,
             String resourceName,
@@ -584,11 +713,6 @@ public final class DynamicColorPalette {
             if (id == 0 && frameworkFallbackName != null) {
                 id = resources.getIdentifier(frameworkFallbackName, "color", "android");
             }
-            if (id == 0) {
-                throw new IllegalStateException(
-                        "NewX dynamic color resource is missing on Android 12+: " + resourceName
-                );
-            }
             if (packageIds == null) {
                 packageIds = new HashMap<>();
                 cache.ids.put(packageName, packageIds);
@@ -617,6 +741,77 @@ public final class DynamicColorPalette {
 
     private static long pack(int argb) {
         return ((long) argb) << 32;
+    }
+
+    /**
+     * Re-renders a framework tonal-palette color at a role tone, mirroring the framework's
+     * {@code lStar} color adjustment: the CIE L* lightness is replaced while the chromatic
+     * a and b components (hue and chroma) are kept. Used for surface roles whose Material
+     * tone has no direct framework palette shade (for example light surface, tone 98).
+     */
+    static int applyTone(int color, int lStar) {
+        double[] lab = new double[3];
+        colorToLAB(color, lab);
+        return labToColor(lStar, lab[1], lab[2]);
+    }
+
+    // CIE Lab conversion against the sRGB D65 white point, matching androidx.core's
+    // ColorUtils and the framework's own colorToLAB/LABToColor.
+    private static final double WHITE_POINT_X = 0.95047;
+    private static final double WHITE_POINT_Y = 1.0;
+    private static final double WHITE_POINT_Z = 1.08883;
+
+    static void colorToLAB(int color, double[] outLab) {
+        double r = linearize((color >> 16) & 0xFF);
+        double g = linearize((color >> 8) & 0xFF);
+        double b = linearize(color & 0xFF);
+        double x = 0.4124 * r + 0.3576 * g + 0.1805 * b;
+        double y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        double z = 0.0193 * r + 0.1192 * g + 0.9505 * b;
+        double fx = labF(x / WHITE_POINT_X);
+        double fy = labF(y / WHITE_POINT_Y);
+        double fz = labF(z / WHITE_POINT_Z);
+        outLab[0] = Math.max(0.0, 116.0 * fy - 16.0);
+        outLab[1] = 500.0 * (fx - fy);
+        outLab[2] = 200.0 * (fy - fz);
+    }
+
+    static int labToColor(double l, double a, double b) {
+        double fy = (l + 16.0) / 116.0;
+        double fx = a / 500.0 + fy;
+        double fz = fy - b / 200.0;
+        double x = labFInverse(fx) * WHITE_POINT_X;
+        double y = labFInverse(fy) * WHITE_POINT_Y;
+        double z = labFInverse(fz) * WHITE_POINT_Z;
+        double r = 3.2406 * x - 1.5372 * y - 0.4986 * z;
+        double g = -0.9689 * x + 1.8758 * y + 0.0415 * z;
+        double blue = 0.0557 * x - 0.2040 * y + 1.0570 * z;
+        return 0xFF000000
+                | (delinearize(r) << 16)
+                | (delinearize(g) << 8)
+                | delinearize(blue);
+    }
+
+    private static double labF(double t) {
+        return t > 216.0 / 24389.0 ? Math.cbrt(t) : (24389.0 / 27.0 * t + 16.0) / 116.0;
+    }
+
+    private static double labFInverse(double ft) {
+        double ftCubed = ft * ft * ft;
+        return ftCubed > 216.0 / 24389.0 ? ftCubed : (116.0 * ft - 16.0) / (24389.0 / 27.0);
+    }
+
+    private static double linearize(int channel) {
+        double c = channel / 255.0;
+        return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    }
+
+    private static int delinearize(double channel) {
+        double c = channel <= 0.0031308
+                ? 12.92 * channel
+                : 1.055 * Math.pow(channel, 1.0 / 2.4) - 0.055;
+        int v = (int) Math.round(c * 255.0);
+        return Math.max(0, Math.min(255, v));
     }
 
     private static void requireSupported() {
